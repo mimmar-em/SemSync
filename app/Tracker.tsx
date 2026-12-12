@@ -1,6 +1,7 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
 import {
+  HardDrive,
   CloudCheck,
   CloudOff,
   BookOpen,
@@ -48,8 +49,12 @@ export default function Tracker({
   client,
   owner,
   logout,
+  offerSync = false,
+  pending = false,
 }: {
-  client: SupabaseClient;
+  client: SupabaseClient | null;
+  offerSync?: boolean;
+  pending?: boolean;
   owner: string;
   logout: () => void;
 }) {
@@ -61,6 +66,44 @@ export default function Tracker({
   const modal = useRef<HTMLDialogElement>(null),
     rev = useRef(0),
     busy = useRef(false);
+  const [copyable, offerCopy] = useState(false);
+  const storageKey = "coursetrack.guest.v1";
+  function localData(): Data {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+    return Object.fromEntries(
+      Object.entries(saved).filter(
+        ([k, v]) =>
+          typeof v === "string" &&
+          (k === "name"
+            ? v.length <= 80
+            : courses.some((c) => c.id === k) &&
+              ["done", "active", ""].includes(v)),
+      ),
+    ) as Data;
+  }
+  async function copyGuest() {
+    if (!client || busy.current) return;
+    busy.current = true;
+    rev.current++;
+    status("Saving…");
+    try {
+      const rows = Object.entries(localData())
+        .filter(([, value]) => value)
+        .map(([code, value]) => ({ user_id: owner, code, value }));
+      if (rows.length) {
+        const { error } = await client.from("progress").insert(rows);
+        if (error) throw error;
+      }
+      offerCopy(false);
+    } catch {
+      window.alert(
+        "Could not copy browser progress. Your local data is unchanged.",
+      );
+    } finally {
+      busy.current = false;
+      refresh();
+    }
+  }
   async function refresh(code = "", value = "") {
     if (busy.current) return;
     const n = ++rev.current;
@@ -69,6 +112,17 @@ export default function Tracker({
       status("Saving…");
     }
     try {
+      if (!owner) {
+        const saved = localData();
+        if (code) {
+          saved[code] = value;
+          localStorage.setItem(storageKey, JSON.stringify(saved));
+        }
+        set(saved);
+        status("This browser");
+        return;
+      }
+      if (!client) throw Error();
       const {
         data: { session },
       } = await client.auth.getSession();
@@ -91,6 +145,14 @@ export default function Tracker({
       if (!res.ok) throw Error();
       const next = await res.json();
       if (rev.current === n) {
+        try {
+          offerCopy(
+            !Object.keys(next).length &&
+              Object.values(localData()).some(Boolean),
+          );
+        } catch {
+          offerCopy(false);
+        }
         set(next);
         status("Synced");
       }
@@ -116,7 +178,7 @@ export default function Tracker({
     incl = totals(d, true),
     earned = sum(done),
     pct = Math.floor((earned / 130) * 100),
-    disabled = sync !== "Synced";
+    disabled = pending || !["Synced", "This browser"].includes(sync);
   const core = courses
     .filter(
       (c) => c.cat === 2 || /^(MAT|PHY|CHE|BIO|ENG|BEN|PHI|CSE115)/.test(c.id),
@@ -171,8 +233,10 @@ export default function Tracker({
           >
             {["Offline", "Save failed"].includes(sync) ? (
               <CloudOff />
-            ) : (
+            ) : owner ? (
               <CloudCheck />
+            ) : (
+              <HardDrive />
             )}
             {sync}
             {["Offline", "Save failed"].includes(sync) && " · Reload"}
@@ -181,12 +245,19 @@ export default function Tracker({
             <BookOpen />
             Curriculum
           </button>
-          <button className="exit" onClick={logout}>
-            Sign out
-          </button>
+          {owner || offerSync ? (
+            <button className="exit" disabled={pending} onClick={logout}>
+              {owner ? "Sign out" : "Sync"}
+            </button>
+          ) : null}
         </nav>
       </header>
       <main>
+        {owner && copyable && (
+          <button className="guide" disabled={disabled} onClick={copyGuest}>
+            Copy this browser’s checklist to your empty cloud account
+          </button>
+        )}
         <section className="hero">
           <div
             className="ring"
